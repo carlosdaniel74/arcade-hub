@@ -19,7 +19,7 @@ interface QuestionData {
 
 let socket: Socket;
 
-export default function MainGame({ currentUser }: { currentUser: any }) {
+export default function MainGame({ currentUser = null }: { currentUser?: any }) {
   const [user, setUser] = useState<any>(currentUser);
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [players, setPlayers] = useState<Player[]>([]);
