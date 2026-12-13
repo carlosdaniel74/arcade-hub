@@ -3,8 +3,10 @@
 import { useState, useEffect } from 'react';
 
 const MINI_GAMES = [
+  { id: 'main-event', name: 'Main Event', icon: '⭐' },
   { id: 'snake', name: 'Snake Retro', icon: '🐍' },
   { id: 'memory', name: 'Memorama', icon: '🃏' },
+  { id: 'clicker', name: 'Cookie Clicker', icon: '⚡' },
 ];
 
 interface ScoreItem {

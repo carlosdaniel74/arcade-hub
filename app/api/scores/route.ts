@@ -39,14 +39,15 @@ export async function POST(request: Request) {
     const body = await request.json();
     const { gameId, score } = body;
 
-    if (!gameId || score === undefined) {
-      return NextResponse.json({ success: false, error: 'Datos incompletos' }, { status: 400 });
+    const numericScore = Number(score);
+    if (!gameId || typeof gameId !== 'string' || !Number.isFinite(numericScore) || numericScore < 0) {
+      return NextResponse.json({ success: false, error: 'Datos incompletos o inválidos' }, { status: 400 });
     }
 
     const cookieStore = await cookies();
     const guestId = cookieStore.get('guest_user_id')?.value;
 
-    if (!guestId) {
+    if (!guestId || Number.isNaN(Number(guestId))) {
       return NextResponse.json({ success: false, error: 'No hay sesión de usuario activa' }, { status: 401 });
     }
 
@@ -66,12 +67,13 @@ export async function POST(request: Request) {
       const currentBestScore = existingScoreRecord[0].score;
 
       // 2. Si el nuevo puntaje es mayor al que ya tenía, lo actualizamos
-      if (score > currentBestScore) {
+      if (numericScore > currentBestScore) {
         await db
           .update(scores)
           .set({
-            score,
+            score: Math.floor(numericScore),
             playerName: user.username, // Por si cambió de nombre/se vinculó a Discord
+            createdAt: new Date().toISOString(),
           })
           .where(eq(scores.id, existingScoreRecord[0].id));
 
@@ -86,7 +88,7 @@ export async function POST(request: Request) {
         userId: user.id,
         playerName: user.username,
         gameId,
-        score,
+        score: Math.floor(numericScore),
         pointsEarned: 0,
       });
 

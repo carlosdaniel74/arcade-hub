@@ -5,7 +5,9 @@ import { useState } from 'react';
 import MainEventCard from './mainEventCard';
 import SnakeGame from '../games/snakeGame';
 import MemoryGame from '../games/MemoryGame';
+import ClickerGame from '../games/ClickerGame';
 import MainGame from '../games/MainGame';
+import type { GuestUser } from '../page';
 
 const MINI_GAMES = [
   { id: 'snake', name: 'Snake Retro', description: 'Come la manzana y crece sin chocar.', icon: '🐍' },
@@ -13,10 +15,22 @@ const MINI_GAMES = [
   { id: 'clicker', name: 'Cookie Clicker', description: 'Haz clic tan rápido como puedas.', icon: '⚡' },
 ];
 
-export default function GamesSection() {
+interface GamesSectionProps {
+  currentUser?: GuestUser | null;
+  isLoadingUser?: boolean;
+  onRefreshUser?: () => void;
+}
+
+export default function GamesSection({
+  currentUser,
+  isLoadingUser = false,
+  onRefreshUser,
+}: GamesSectionProps) {
   const [selectedGame, setSelectedGame] = useState<string | null>(null);
 
   if (selectedGame) {
+    const activeMiniGame = MINI_GAMES.find((g) => g.id === selectedGame);
+
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 flex flex-col items-center animate-fadeIn">
         <div className="w-full flex justify-between items-center mb-4">
@@ -27,7 +41,7 @@ export default function GamesSection() {
             ← Volver a los juegos
           </button>
           <span className="text-sm font-semibold uppercase tracking-wider text-purple-400">
-            Jugando: {selectedGame === 'main-event' ? '⭐ Main Event' : selectedGame}
+            Jugando: {selectedGame === 'main-event' ? '⭐ Main Event' : activeMiniGame?.name || selectedGame}
           </span>
         </div>
 
@@ -36,14 +50,15 @@ export default function GamesSection() {
             <SnakeGame onFinish={(score) => console.log('Score Snake:', score)} />
           ) : selectedGame === 'memory' ? (
             <MemoryGame onFinish={(score) => console.log('Score Memory:', score)} />
+          ) : selectedGame === 'clicker' ? (
+            <ClickerGame onFinish={(score) => console.log('Score Clicker:', score)} />
           ) : selectedGame === 'main-event' ? (
-            <MainGame />
-          ) : (
-            <div className="text-slate-500 text-center">
-              <p className="text-xl font-bold mb-2">Minijuego: {selectedGame}</p>
-              <p className="text-sm">[Aquí va el canvas o lógica del minijuego en JS/React]</p>
-            </div>
-          )}
+            <MainGame
+              currentUser={currentUser}
+              isLoadingUser={isLoadingUser}
+              onPointsUpdated={onRefreshUser}
+            />
+          ) : null}
         </div>
       </div>
     );

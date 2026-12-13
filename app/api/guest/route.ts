@@ -8,11 +8,11 @@ import crypto from 'crypto';
 
 export async function GET() {
   const cookieStore = await cookies();
-  let guestId = cookieStore.get('guest_user_id')?.value;
+  const guestId = cookieStore.get('guest_user_id')?.value;
 
   let user = null;
 
-  if (guestId) {
+  if (guestId && !Number.isNaN(Number(guestId))) {
     // Intentar buscar al usuario en la base de datos por su ID de cookie
     const existing = await db.select().from(users).where(eq(users.id, Number(guestId)));
     if (existing.length > 0) {

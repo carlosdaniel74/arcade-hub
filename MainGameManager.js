@@ -12,17 +12,25 @@ class MainGameManager {
     this.finishTimeout = null;
     this.currentTurnIndex = 0;
 
-    // ⚙️ CONFIGURACIÓN DE REGLAS (Modifica estos valores fácilmente)
-    this.INITIAL_LIVES = 3;   // Número de vidas con las que empieza cada jugador
-    this.TURN_DURATION = 20;  // Tiempo máximo de respuesta en segundos
+    // Configuración de reglas
+    this.MAX_PLAYERS = 8;
+    this.INITIAL_LIVES = 3;
+    this.TURN_DURATION = 20;
+    this.WINNER_POINTS = 100;
 
     this.timer = this.TURN_DURATION;
     this.timerInterval = null;
     this.winner = null;
+    this.lastPointsAwarded = 0;
 
     // 1. Conectar a SQLite (diccionario.db) en modo solo lectura
-    const dbPath = path.join(__dirname, 'diccionario.db');
-    this.dictDb = new Database(dbPath, { readonly: true });
+    const dictPath = path.join(__dirname, 'diccionario.db');
+    this.dictDb = new Database(dictPath, { readonly: true });
+
+    // 2. Conectar a SQLite (dev.db) para acreditar puntos y guardar scores del Main Event
+    const appDbPath = path.join(__dirname, 'dev.db');
+    this.appDb = new Database(appDbPath);
+    this.appDb.pragma('journal_mode = WAL');
 
     // Cargar catálogo de sílabas y calcular la frecuencia total para el sorteo ponderado
     this.silabasCatalog = this.dictDb.prepare('SELECT id, silaba, frecuencia FROM silabas').all();
@@ -37,14 +45,69 @@ class MainGameManager {
       LIMIT 1
     `);
 
-    // Estado de la partida en curso (en memoria)
+    // Sentencias preparadas para otorgar puntos al ganador en dev.db
+    this.stmtGetUser = this.appDb.prepare('SELECT id, username FROM users WHERE id = ?');
+    this.stmtAddPoints = this.appDb.prepare('UPDATE users SET points_balance = points_balance + ? WHERE id = ?');
+    this.stmtGetMainScore = this.appDb.prepare('SELECT id, score, points_earned FROM scores WHERE user_id = ? AND game_id = ?');
+    this.stmtInsertMainScore = this.appDb.prepare(`
+      INSERT INTO scores (user_id, player_name, game_id, score, points_earned, created_at)
+      VALUES (?, ?, 'main-event', ?, ?, ?)
+    `);
+    this.stmtUpdateMainScore = this.appDb.prepare(`
+      UPDATE scores
+      SET score = MAX(score, ?),
+          points_earned = points_earned + ?,
+          player_name = ?,
+          created_at = ?
+      WHERE id = ?
+    `);
+
     this.currentSyllableObj = null;
     this.usedWords = new Set();
   }
 
+  normalizeWord(rawText) {
+    if (typeof rawText !== 'string') return '';
+    return rawText
+      .trim()
+      .toLowerCase()
+      .replace(/[áàäâ]/g, 'a')
+      .replace(/[éèëê]/g, 'e')
+      .replace(/[íìïî]/g, 'i')
+      .replace(/[óòöô]/g, 'o')
+      .replace(/[úùüû]/g, 'u');
+  }
+
+  getPublicPlayer(player) {
+    if (!player) return null;
+    return {
+      id: player.id,
+      name: player.name,
+      avatar: player.avatar,
+      lives: player.lives,
+      maxLives: player.maxLives,
+      isReady: player.isReady,
+    };
+  }
+
+  getPublicPlayers() {
+    return this.players.map((p) => this.getPublicPlayer(p));
+  }
+
+  findPlayerBySocket(socketId) {
+    return this.players.find((p) => p.sockets.has(socketId));
+  }
+
+  emitToPlayer(player, event, payload) {
+    if (!player) return;
+    for (const sid of player.sockets) {
+      this.io.to(sid).emit(event, payload);
+    }
+  }
+
   pickWeightedSyllable() {
     if (this.silabasCatalog.length === 0) return { id: 1, silaba: 'ho', frecuencia: 100 };
-    
+
     let random = Math.random() * this.totalFrecuencia;
     for (const item of this.silabasCatalog) {
       if (random < item.frecuencia) {
@@ -55,55 +118,92 @@ class MainGameManager {
     return this.silabasCatalog[0];
   }
 
-  addPlayer(socket, userData) {
-    let player = this.players.find(p => p.id === userData.id);
+  addPlayer(socket, userData = {}) {
+    const playerId = String(userData.id || socket.id);
+    let player = this.players.find((p) => p.id === playerId);
 
-    // Si la partida anterior ya había terminado y entra un jugador nuevo,
-    // reiniciamos la sala a 'waiting' para que pueda empezar una partida limpia
+    // Si la partida anterior ya había terminado y entra un jugador nuevo, reiniciar a 'waiting'
     if (!player && this.gameState === 'finished') {
       this.resetGame();
     }
 
     if (!player) {
+      if (this.players.length >= this.MAX_PLAYERS) {
+        socket.emit('room_error', 'La sala está llena (máximo 8 jugadores). Intenta de nuevo en unos momentos.');
+        this.syncGameState(socket);
+        socket.emit('update_players', this.getPublicPlayers());
+        return;
+      }
+
+      // Verificar nombre real en BD si el id es numérico
+      let resolvedName = typeof userData.username === 'string' && userData.username.trim()
+        ? userData.username.trim().slice(0, 32)
+        : `Guest_${socket.id.slice(0, 4)}`;
+
+      const numericId = Number(playerId);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        const dbUser = this.stmtGetUser.get(numericId);
+        if (dbUser && dbUser.username) {
+          resolvedName = dbUser.username;
+        }
+      }
+
       player = {
-        id: userData.id || socket.id,
-        name: userData.username || `Guest_${socket.id.slice(0, 4)}`,
-        avatar: userData.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${socket.id}`,
-        // Si entra a mitad de una partida en curso, entra eliminado (0 vidas) como espectador
+        id: playerId,
+        name: resolvedName,
+        avatar:
+          typeof userData.avatar === 'string' && userData.avatar.startsWith('https://')
+            ? userData.avatar
+            : `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(resolvedName)}`,
         lives: this.gameState === 'playing' ? 0 : this.INITIAL_LIVES,
         maxLives: this.INITIAL_LIVES,
         isReady: this.gameState === 'playing',
-        socketId: socket.id
+        correctWords: 0,
+        sockets: new Set([socket.id]),
       };
       this.players.push(player);
+
+      // Si había una cuenta regresiva activa y entra alguien nuevo sin estar listo, cancelarla
+      if (this.gameState === 'countdown' && !this.checkAllReady()) {
+        this.cancelCountdown();
+      }
     } else {
-      player.socketId = socket.id;
+      player.sockets.add(socket.id);
     }
 
     this.syncGameState(socket);
     this.broadcastRoomState();
 
-    // Sincronizar al recién llegado si la partida ya está en curso
+    // Sincronizar al recién llegado o reconectado si la partida ya está en curso
     if (this.gameState === 'playing' && this.currentSyllableObj) {
       socket.emit('next_question', { type: 'text', content: this.currentSyllableObj.silaba });
       socket.emit('update_used_words', Array.from(this.usedWords));
       if (this.players[this.currentTurnIndex]) {
         socket.emit('set_active_turn', {
           playerId: this.players[this.currentTurnIndex].id,
-          duration: this.timer
+          duration: this.timer,
         });
       }
     }
   }
 
   removePlayer(socketId) {
-    const disconnectedIndex = this.players.findIndex(p => p.socketId === socketId);
+    const disconnectedIndex = this.players.findIndex((p) => p.sockets.has(socketId));
     if (disconnectedIndex === -1) return;
 
-    this.players = this.players.filter(p => p.socketId !== socketId);
-    
+    const player = this.players[disconnectedIndex];
+    player.sockets.delete(socketId);
+
+    // Si el jugador aún tiene otra pestaña conectada, no lo sacamos de la partida
+    if (player.sockets.size > 0) return;
+
+    const wasActiveTurn = disconnectedIndex === this.currentTurnIndex;
+    this.players.splice(disconnectedIndex, 1);
+
     if (this.players.length < 2 && this.gameState === 'countdown') {
       this.cancelCountdown();
+    } else if (this.gameState === 'waiting' && this.checkAllReady()) {
+      this.startCountdown();
     }
 
     if (this.players.length === 0) {
@@ -112,29 +212,42 @@ class MainGameManager {
     }
 
     if (this.gameState === 'playing') {
-      if (this.checkGameOver()) return;
-
-      if (disconnectedIndex <= this.currentTurnIndex) {
-        this.currentTurnIndex = Math.max(0, this.currentTurnIndex - 1);
+      if (this.checkGameOver()) {
+        this.broadcastRoomState();
+        return;
       }
-      this.currentTurnIndex = this.currentTurnIndex % this.players.length;
-      
-      if (this.players[this.currentTurnIndex].lives <= 0) {
-        this.nextTurn();
-      } else {
+
+      if (wasActiveTurn) {
+        // El jugador que tenía el turno se desconectó: pasar al siguiente vivo y reiniciar reloj
+        this.currentTurnIndex = disconnectedIndex % this.players.length;
+        let attempts = 0;
+        while (this.players[this.currentTurnIndex].lives <= 0 && attempts < this.players.length) {
+          this.currentTurnIndex = (this.currentTurnIndex + 1) % this.players.length;
+          attempts++;
+        }
+        this.resetTimer();
         const activePlayer = this.players[this.currentTurnIndex];
         this.io.emit('set_active_turn', { playerId: activePlayer.id, duration: this.timer });
+      } else {
+        // Se desconectó otro jugador: mantener el índice apuntando al mismo jugador activo sin reiniciar su tiempo
+        if (disconnectedIndex < this.currentTurnIndex) {
+          this.currentTurnIndex = Math.max(0, this.currentTurnIndex - 1);
+        }
+        const activePlayer = this.players[this.currentTurnIndex];
+        if (activePlayer) {
+          this.io.emit('set_active_turn', { playerId: activePlayer.id, duration: this.timer });
+        }
       }
     }
 
     this.broadcastRoomState();
   }
 
-  toggleReady(userId, isReady) {
-    const player = this.players.find(p => p.id === userId);
+  toggleReady(socketId, isReady) {
+    const player = this.findPlayerBySocket(socketId);
     if (!player || this.gameState === 'playing' || this.gameState === 'finished') return;
 
-    player.isReady = isReady;
+    player.isReady = Boolean(isReady);
     this.broadcastRoomState();
 
     if (this.checkAllReady() && this.gameState !== 'countdown') {
@@ -146,7 +259,7 @@ class MainGameManager {
 
   checkAllReady() {
     if (this.players.length < 2) return false;
-    return this.players.every(p => p.isReady);
+    return this.players.every((p) => p.isReady);
   }
 
   startCountdown() {
@@ -162,6 +275,7 @@ class MainGameManager {
 
       if (this.countdownTimer <= 0) {
         clearInterval(this.countdownInterval);
+        this.countdownInterval = null;
         this.startGame();
       }
     }, 1000);
@@ -173,11 +287,17 @@ class MainGameManager {
       this.countdownInterval = null;
     }
     this.gameState = 'waiting';
+    this.countdownTimer = 10;
     this.io.emit('game_state_update', { gameState: this.gameState, countdown: 10 });
     this.broadcastRoomState();
   }
 
   startGame() {
+    if (this.players.length < 2) {
+      this.cancelCountdown();
+      return;
+    }
+
     if (this.finishTimeout) {
       clearTimeout(this.finishTimeout);
       this.finishTimeout = null;
@@ -185,24 +305,28 @@ class MainGameManager {
 
     this.gameState = 'playing';
     this.winner = null;
+    this.lastPointsAwarded = 0;
     this.currentTurnIndex = 0;
     this.usedWords.clear();
-    
-    // Asignar el número de vidas inicial a todos los jugadores en la sala
-    this.players.forEach(p => {
+
+    this.players.forEach((p) => {
       p.lives = this.INITIAL_LIVES;
       p.maxLives = this.INITIAL_LIVES;
+      p.correctWords = 0;
     });
 
     this.currentSyllableObj = this.pickWeightedSyllable();
-    
-    this.io.emit('game_state_update', { gameState: this.gameState, winner: null });
+
+    this.io.emit('game_state_update', { gameState: this.gameState, winner: null, pointsAwarded: 0 });
     this.io.emit('update_used_words', []);
     this.broadcastRoomState();
     this.startNewRound();
   }
 
-  returnToLobby() {
+  returnToLobby(socketId) {
+    if (this.gameState !== 'finished') return;
+    const player = this.findPlayerBySocket(socketId);
+    if (!player) return;
     this.resetGame();
   }
 
@@ -220,46 +344,96 @@ class MainGameManager {
     this.gameState = 'waiting';
     this.countdownTimer = 10;
     this.winner = null;
+    this.lastPointsAwarded = 0;
     this.usedWords.clear();
     this.currentSyllableObj = null;
-    
-    this.players.forEach(p => {
+
+    this.players.forEach((p) => {
       p.isReady = false;
       p.lives = this.INITIAL_LIVES;
       p.maxLives = this.INITIAL_LIVES;
+      p.correctWords = 0;
     });
 
     this.io.emit('update_used_words', []);
-    this.io.emit('game_state_update', { gameState: this.gameState, countdown: 10, winner: null });
+    this.io.emit('game_state_update', {
+      gameState: this.gameState,
+      countdown: 10,
+      winner: null,
+      pointsAwarded: 0,
+    });
     this.broadcastRoomState();
   }
 
   syncGameState(socket) {
-    socket.emit('game_state_update', { 
-      gameState: this.gameState, 
+    socket.emit('game_state_update', {
+      gameState: this.gameState,
       countdown: this.countdownTimer,
-      winner: this.winner
+      winner: this.getPublicPlayer(this.winner),
+      pointsAwarded: this.lastPointsAwarded,
     });
   }
 
   broadcastRoomState() {
-    this.io.emit('update_players', this.players);
+    this.io.emit('update_players', this.getPublicPlayers());
+  }
+
+  awardMainEventResults(winnerPlayer) {
+    let awarded = 0;
+    try {
+      const nowIso = new Date().toISOString();
+      const saveTx = this.appDb.transaction(() => {
+        for (const p of this.players) {
+          const userId = Number(p.id);
+          if (!Number.isInteger(userId) || userId <= 0) continue;
+
+          const dbUser = this.stmtGetUser.get(userId);
+          if (!dbUser) continue;
+
+          const isWinner = winnerPlayer && winnerPlayer.id === p.id;
+          const pts = isWinner ? this.WINNER_POINTS + p.correctWords * 10 : p.correctWords * 2;
+          const matchScore = p.correctWords * 100 + (isWinner ? p.lives * 50 : 0);
+
+          if (isWinner) {
+            awarded = pts;
+          }
+
+          if (pts > 0) {
+            this.stmtAddPoints.run(pts, userId);
+          }
+
+          if (matchScore > 0 || isWinner) {
+            const existing = this.stmtGetMainScore.get(userId, 'main-event');
+            if (existing) {
+              this.stmtUpdateMainScore.run(matchScore, pts, dbUser.username, nowIso, existing.id);
+            } else {
+              this.stmtInsertMainScore.run(userId, dbUser.username, matchScore, pts, nowIso);
+            }
+          }
+        }
+      });
+      saveTx();
+    } catch (err) {
+      console.error('Error al guardar recompensas del Main Event:', err);
+    }
+    return awarded;
   }
 
   checkGameOver() {
-    const alivePlayers = this.players.filter(p => p.lives > 0);
-    
+    const alivePlayers = this.players.filter((p) => p.lives > 0);
+
     if (alivePlayers.length <= 1 && this.players.length >= 1) {
       this.stopGameLoop();
       this.gameState = 'finished';
       this.winner = alivePlayers[0] || null;
-      
-      this.io.emit('game_state_update', { 
-        gameState: this.gameState, 
-        winner: this.winner 
+      this.lastPointsAwarded = this.awardMainEventResults(this.winner);
+
+      this.io.emit('game_state_update', {
+        gameState: this.gameState,
+        winner: this.getPublicPlayer(this.winner),
+        pointsAwarded: this.lastPointsAwarded,
       });
 
-      // Regresar automáticamente al Lobby después de 15 segundos si nadie presionó el botón
       this.finishTimeout = setTimeout(() => {
         if (this.gameState === 'finished') {
           this.resetGame();
@@ -276,7 +450,7 @@ class MainGameManager {
 
     this.currentSyllableObj = this.pickWeightedSyllable();
     this.io.emit('next_question', { type: 'text', content: this.currentSyllableObj.silaba });
-    
+
     this.resetTimer();
     this.nextTurn();
   }
@@ -285,11 +459,12 @@ class MainGameManager {
     player.lives = Math.max(0, player.lives - 1);
 
     if (feedbackMessage) {
-      this.io.to(player.socketId).emit('answer_feedback', {
+      this.emitToPlayer(player, 'answer_feedback', {
         success: false,
-        message: player.lives === 0 
-          ? `💀 ¡Te quedaste sin vidas! Has sido eliminado.` 
-          : `${feedbackMessage} (-1 ❤️)`
+        message:
+          player.lives === 0
+            ? '💀 ¡Te quedaste sin vidas! Has sido eliminado.'
+            : `${feedbackMessage} (-1 ❤️)`,
       });
     }
 
@@ -297,13 +472,15 @@ class MainGameManager {
     this.advanceSyllableAndTurn();
   }
 
-  handleAnswer(userId, typedText) {
+  handleAnswer(socketId, typedText) {
     if (this.gameState !== 'playing' || !this.currentSyllableObj) return;
-    
-    const activePlayer = this.players[this.currentTurnIndex];
-    if (!activePlayer || activePlayer.id !== userId || activePlayer.lives <= 0) return;
+    if (typeof typedText !== 'string') return;
 
-    const cleanWord = typedText.trim().toLowerCase();
+    const activePlayer = this.players[this.currentTurnIndex];
+    if (!activePlayer || !activePlayer.sockets.has(socketId) || activePlayer.lives <= 0) return;
+
+    const cleanWord = this.normalizeWord(typedText);
+    if (!cleanWord) return;
 
     // 1. Si ya fue usada en esta partida -> -1 vida, cambia sílaba y pasa al siguiente
     if (this.usedWords.has(cleanWord)) {
@@ -315,21 +492,23 @@ class MainGameManager {
     const match = this.stmtValidarPalabra.get(cleanWord, this.currentSyllableObj.id);
 
     if (match) {
-      // Acierto: conserva sus vidas, registra palabra, cambia sílaba y pasa turno
+      activePlayer.correctWords = (activePlayer.correctWords || 0) + 1;
       this.usedWords.add(cleanWord);
       this.io.emit('update_used_words', Array.from(this.usedWords));
       this.broadcastRoomState();
       this.advanceSyllableAndTurn();
     } else {
-      // Palabra inválida -> -1 vida, cambia sílaba y pasa al siguiente
-      this.penalizePlayer(activePlayer, `"${cleanWord}" no es válida para "${this.currentSyllableObj.silaba.toUpperCase()}"`);
+      this.penalizePlayer(
+        activePlayer,
+        `"${cleanWord}" no es válida para "${this.currentSyllableObj.silaba.toUpperCase()}"`
+      );
     }
   }
 
   nextTurn() {
     if (this.players.length === 0) return;
-    
-    const aliveCount = this.players.filter(p => p.lives > 0).length;
+
+    const aliveCount = this.players.filter((p) => p.lives > 0).length;
     if (aliveCount <= 1) {
       this.checkGameOver();
       return;
