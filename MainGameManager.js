@@ -127,6 +127,24 @@ class MainGameManager {
       this.resetGame();
     }
 
+    // Resolver nombre real en BD si el id es numérico
+    let resolvedName = typeof userData.username === 'string' && userData.username.trim()
+      ? userData.username.trim().slice(0, 32)
+      : `Guest_${socket.id.slice(0, 4)}`;
+
+    const numericId = Number(playerId);
+    if (Number.isInteger(numericId) && numericId > 0) {
+      const dbUser = this.stmtGetUser.get(numericId);
+      if (dbUser && dbUser.username) {
+        resolvedName = dbUser.username;
+      }
+    }
+
+    const resolvedAvatar =
+      typeof userData.avatar === 'string' && userData.avatar.startsWith('https://')
+        ? userData.avatar
+        : `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(resolvedName)}`;
+
     if (!player) {
       if (this.players.length >= this.MAX_PLAYERS) {
         socket.emit('room_error', 'La sala está llena (máximo 8 jugadores). Intenta de nuevo en unos momentos.');
@@ -135,26 +153,10 @@ class MainGameManager {
         return;
       }
 
-      // Verificar nombre real en BD si el id es numérico
-      let resolvedName = typeof userData.username === 'string' && userData.username.trim()
-        ? userData.username.trim().slice(0, 32)
-        : `Guest_${socket.id.slice(0, 4)}`;
-
-      const numericId = Number(playerId);
-      if (Number.isInteger(numericId) && numericId > 0) {
-        const dbUser = this.stmtGetUser.get(numericId);
-        if (dbUser && dbUser.username) {
-          resolvedName = dbUser.username;
-        }
-      }
-
       player = {
         id: playerId,
         name: resolvedName,
-        avatar:
-          typeof userData.avatar === 'string' && userData.avatar.startsWith('https://')
-            ? userData.avatar
-            : `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(resolvedName)}`,
+        avatar: resolvedAvatar,
         lives: this.gameState === 'playing' ? 0 : this.INITIAL_LIVES,
         maxLives: this.INITIAL_LIVES,
         isReady: this.gameState === 'playing',
@@ -168,6 +170,8 @@ class MainGameManager {
         this.cancelCountdown();
       }
     } else {
+      player.name = resolvedName;
+      player.avatar = resolvedAvatar;
       player.sockets.add(socket.id);
     }
 

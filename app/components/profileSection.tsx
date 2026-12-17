@@ -25,7 +25,13 @@ const GAME_LABELS: Record<string, string> = {
   clicker: '⚡ Cookie Clicker',
 };
 
-export default function ProfileSection({ currentUser }: { currentUser?: GuestUser | null }) {
+export default function ProfileSection({
+  currentUser,
+  onEditName,
+}: {
+  currentUser?: GuestUser | null;
+  onEditName?: () => void;
+}) {
   const [profile, setProfile] = useState<ProfileData>({
     username: currentUser?.username ?? 'Invitado',
     pointsBalance: currentUser?.pointsBalance ?? 0,
@@ -59,10 +65,21 @@ export default function ProfileSection({ currentUser }: { currentUser?: GuestUse
 
   return (
     <section>
-      <h2 className="text-2xl font-semibold mb-6">
-        Tus Puntos Generados y Perfil{' '}
-        <span className="text-sm font-normal text-slate-400">({profile.username})</span>
-      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+        <h2 className="text-2xl font-semibold">
+          Tus Puntos Generados y Perfil{' '}
+          <span className="text-sm font-normal text-slate-400">({profile.username})</span>
+        </h2>
+        {onEditName && (
+          <button
+            type="button"
+            onClick={onEditName}
+            className="text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-3.5 py-2 rounded-xl transition-colors cursor-pointer"
+          >
+            ✏️ Cambiar nombre
+          </button>
+        )}
+      </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="bg-gradient-to-br from-purple-900/30 to-slate-900 border border-purple-500/30 rounded-2xl p-6 shadow-lg">
